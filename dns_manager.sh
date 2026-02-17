@@ -13,7 +13,7 @@ set -euo pipefail
 # CONSTANTES Y VARIABLES GLOBALES
 #==============================================================================
 
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="1.1.0"
 readonly BIND_CONFIG="/etc/named.conf"
 readonly BIND_ZONES_DIR="/var/named"
 readonly BIND_DATA_DIR="/var/named/data"
