@@ -317,7 +317,7 @@ ensure_static_ip() {
                     dns_ip_cidr="$dns_ip/$cidr"
                     break
                 fi
-                log_error "CIDR invalido"
+                log_error "CIDR inválido"
             done
         fi
         
@@ -327,25 +327,47 @@ ensure_static_ip() {
             if validate_ip "$dns"; then
                 break
             fi
-            log_error "DNS invalida"
+            log_error "DNS inválida"
         done
         
         configure_static_ip "$interface" "$dns_ip_cidr" "$dns" || return 1
         return 0
     fi
     
-    # Si la IP es la misma, verificar si ya tiene IP estatica
+    # Si la IP es la misma, verificar si ya tiene IP estática
     if check_static_ip "$interface"; then
-        log_success "La interfaz $interface tiene IP estatica configurada"
+        log_success "La interfaz $interface ya tiene IP estática configurada"
+        
+        # Preguntar si quiere cambiar DNS
+        read -rp "¿Desea configurar/cambiar el DNS? (s/n): " response >&2
+        
+        if [[ "$response" =~ ^[sS]$ ]]; then
+            local dns
+            while true; do
+                read -rp "DNS primario: " dns >&2
+                if validate_ip "$dns"; then
+                    break
+                fi
+                log_error "DNS inválida"
+            done
+            
+            # Si no tenemos el CIDR, usar el actual
+            if [[ -z "$dns_ip_cidr" ]]; then
+                dns_ip_cidr="$current_ip_cidr"
+            fi
+            
+            configure_static_ip "$interface" "$dns_ip_cidr" "$dns" || return 1
+        fi
+        
         return 0
     fi
     
-    # Si no tiene IP estatica, preguntar si quiere configurarla
-    log_info "La interfaz $interface no tiene IP estatica configurada"
-    read -rp "¿Desea configurar IP estatica? (s/n): " response >&2
+    # Si no tiene IP estática, preguntar si quiere configurarla
+    log_info "La interfaz $interface no tiene IP estática configurada"
+    read -rp "¿Desea configurar IP estática? (s/n): " response >&2
     
     if [[ ! "$response" =~ ^[sS]$ ]]; then
-        log_info "Continuando sin configurar IP estatica"
+        log_info "Continuando sin configurar IP estática"
         return 0
     fi
     
@@ -356,7 +378,7 @@ ensure_static_ip() {
     fi
     
     if ! validate_ip_cidr "$ip_cidr"; then
-        log_error "IP/CIDR invalida"
+        log_error "IP/CIDR inválida"
         return 1
     fi
     
@@ -365,7 +387,7 @@ ensure_static_ip() {
         if validate_ip "$dns"; then
             break
         fi
-        log_error "DNS invalida"
+        log_error "DNS inválida"
     done
     
     configure_static_ip "$interface" "$ip_cidr" "$dns"
