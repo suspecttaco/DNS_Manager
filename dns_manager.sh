@@ -2,8 +2,8 @@
 
 #==============================================================================
 # Script: DNS Server Manager - Fedora Server 43
-# Descripción: Instalación, configuración y administración de BIND9
-# Autor: Automatización DNS
+# Descripcion: Instalacion, configuracion y administracion de BIND9
+# Autor: Automatizacion DNS
 # Sistema: Fedora Server 43
 #==============================================================================
 
@@ -76,6 +76,40 @@ validate_ip() {
     return 1
 }
 
+validate_ip_cidr() {
+    local ip_cidr="$1"
+    install_ipcalc
+    
+    if [[ ! "$ip_cidr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
+        return 1
+    fi
+    
+    if ipcalc -c "$ip_cidr" &>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+validate_ip_or_cidr() {
+    local input="$1"
+    
+    if [[ "$input" =~ / ]]; then
+        validate_ip_cidr "$input"
+    else
+        validate_ip "$input"
+    fi
+}
+
+extract_ip_from_cidr() {
+    local ip_cidr="$1"
+    echo "$ip_cidr" | cut -d'/' -f1
+}
+
+extract_netmask_from_cidr() {
+    local ip_cidr="$1"
+    echo "$ip_cidr" | cut -d'/' -f2
+}
+
 validate_domain() {
     local domain="$1"
     local regex='^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$'
@@ -97,7 +131,7 @@ validate_hostname() {
 }
 
 #==============================================================================
-# GESTIÓN DE INTERFACES Y IP ESTÁTICA
+# GESTION DE INTERFACES Y IP ESTaTICA
 #==============================================================================
 
 list_network_interfaces() {
@@ -105,9 +139,18 @@ list_network_interfaces() {
     nmcli device status | awk 'NR>1 {printf "  %s - %s (%s)\n", $1, $2, $3}' >&2
 }
 
+get_interface_ip_cidr() {
+    local interface="$1"
+    ip addr show "$interface" 2>/dev/null | grep "inet " | awk '{print $2}' | head -n1
+}
+
 get_interface_ip() {
     local interface="$1"
-    ip addr show "$interface" 2>/dev/null | grep "inet " | awk '{print $2}' | cut -d'/' -f1 | head -n1
+    local ip_cidr
+    ip_cidr=$(get_interface_ip_cidr "$interface")
+    if [[ -n "$ip_cidr" ]]; then
+        extract_ip_from_cidr "$ip_cidr"
+    fi
 }
 
 get_interface_firewall_zone() {
@@ -162,22 +205,21 @@ check_static_ip() {
 
 configure_static_ip() {
     local interface="$1"
-    local ip="$2"
-    local netmask="$3"
-    local dns="$4"
+    local ip_cidr="$2"
+    local dns="$3"
     
     if ! check_interface_exists "$interface"; then
         log_error "La interfaz $interface no existe"
         return 1
     fi
     
-    if ! validate_ip "$ip"; then
-        log_error "IP inválida: $ip"
+    if ! validate_ip_cidr "$ip_cidr"; then
+        log_error "IP/CIDR invalida: $ip_cidr"
         return 1
     fi
     
     if ! validate_ip "$dns"; then
-        log_error "DNS inválida: $dns"
+        log_error "DNS invalida: $dns"
         return 1
     fi
     
@@ -185,18 +227,18 @@ configure_static_ip() {
     connection=$(nmcli -t -f NAME,DEVICE connection show --active | grep ":${interface}$" | cut -d':' -f1)
     
     if [[ -z "$connection" ]]; then
-        log_error "No se encontró conexión activa para $interface"
+        log_error "No se encontro conexion activa para $interface"
         return 1
     fi
     
-    log_info "Configurando IP estática en $interface..."
+    log_info "Configurando IP estatica en $interface..."
     
-    nmcli connection modify "$connection" ipv4.addresses "$ip/$netmask" || return 1
+    nmcli connection modify "$connection" ipv4.addresses "$ip_cidr" || return 1
     nmcli connection modify "$connection" ipv4.dns "$dns" || return 1
     nmcli connection modify "$connection" ipv4.method manual || return 1
     nmcli connection up "$connection" || return 1
     
-    log_success "IP estática configurada correctamente"
+    log_success "IP estatica configurada: $ip_cidr"
     return 0
 }
 
@@ -210,77 +252,127 @@ prompt_interface_selection() {
             echo "$interface"
             return 0
         fi
-        log_error "Interfaz inválida: $interface"
+        log_error "Interfaz invalida: $interface"
     done
 }
 
-prompt_use_current_ip() {
+prompt_dns_ip_selection() {
     local interface="$1"
+    local current_ip_cidr
+    current_ip_cidr=$(get_interface_ip_cidr "$interface")
+    
+    if [[ -n "$current_ip_cidr" ]]; then
+        echo "IP/CIDR actual de $interface: $current_ip_cidr" >&2
+        read -rp "¿Desea usar esta IP para el servidor DNS? (s/n): " response >&2
+        
+        if [[ "$response" =~ ^[sS]$ ]]; then
+            echo "$current_ip_cidr"
+            return 0
+        fi
+    fi
+    
+    local new_ip
+    while true; do
+        read -rp "Ingrese la IP para el servidor DNS (con o sin CIDR, ej: 192.168.1.10/24): " new_ip >&2
+        if validate_ip_or_cidr "$new_ip"; then
+            echo "$new_ip"
+            return 0
+        fi
+        log_error "IP invalida (formato: IP o IP/CIDR, ej: 192.168.1.10 o 192.168.1.10/24)"
+    done
+}
+
+ensure_static_ip() {
+    local interface="$1"
+    local dns_ip_input="$2"
+    
+    local dns_ip
+    local dns_ip_cidr
+    
+    # Determinar si viene con CIDR o sin CIDR
+    if [[ "$dns_ip_input" =~ / ]]; then
+        # Viene con CIDR
+        dns_ip=$(extract_ip_from_cidr "$dns_ip_input")
+        dns_ip_cidr="$dns_ip_input"
+    else
+        # Solo IP
+        dns_ip="$dns_ip_input"
+        dns_ip_cidr=""
+    fi
+    
     local current_ip
     current_ip=$(get_interface_ip "$interface")
+    local current_ip_cidr
+    current_ip_cidr=$(get_interface_ip_cidr "$interface")
     
-    if [[ -z "$current_ip" ]]; then
-        return 1
-    fi
-    
-    echo "IP actual de $interface: $current_ip" >&2
-    read -rp "¿Desea usar esta IP para el servidor DNS? (s/n): " response >&2
-    
-    if [[ "$response" =~ ^[sS]$ ]]; then
-        echo "$current_ip"
+    # Si la IP del DNS es diferente a la actual, necesitamos cambiarla
+    if [[ "$dns_ip" != "$current_ip" ]]; then
+        log_info "La IP del DNS ($dns_ip) es diferente a la IP actual ($current_ip)"
+        
+        # Si no vino con CIDR, pedirla
+        if [[ -z "$dns_ip_cidr" ]]; then
+            while true; do
+                read -rp "Ingrese CIDR para $dns_ip (ej: 24 para /24): " cidr >&2
+                if [[ "$cidr" =~ ^[0-9]+$ ]] && [ "$cidr" -ge 1 ] && [ "$cidr" -le 32 ]; then
+                    dns_ip_cidr="$dns_ip/$cidr"
+                    break
+                fi
+                log_error "CIDR invalido"
+            done
+        fi
+        
+        local dns
+        while true; do
+            read -rp "DNS primario: " dns >&2
+            if validate_ip "$dns"; then
+                break
+            fi
+            log_error "DNS invalida"
+        done
+        
+        configure_static_ip "$interface" "$dns_ip_cidr" "$dns" || return 1
         return 0
     fi
-    return 1
-}
-
-prompt_static_ip_config() {
-    local interface="$1"
     
+    # Si la IP es la misma, verificar si ya tiene IP estatica
     if check_static_ip "$interface"; then
-        log_success "La interfaz $interface ya tiene IP estática configurada"
+        log_success "La interfaz $interface tiene IP estatica configurada"
         return 0
     fi
     
-    log_info "La interfaz $interface no tiene IP estática configurada"
-    
-    read -rp "¿Desea configurar una IP estática? (s/n): " response >&2
+    # Si no tiene IP estatica, preguntar si quiere configurarla
+    log_info "La interfaz $interface no tiene IP estatica configurada"
+    read -rp "¿Desea configurar IP estatica? (s/n): " response >&2
     
     if [[ ! "$response" =~ ^[sS]$ ]]; then
-        log_info "Continuando sin configurar IP estática"
+        log_info "Continuando sin configurar IP estatica"
         return 0
     fi
     
-    local ip netmask dns
+    local ip_cidr dns
+    read -rp "IP/CIDR (actual: $current_ip_cidr, Enter para usar actual): " ip_cidr >&2
+    if [[ -z "$ip_cidr" ]]; then
+        ip_cidr="$current_ip_cidr"
+    fi
     
-    while true; do
-        read -rp "IP del servidor: " ip >&2
-        if validate_ip "$ip"; then
-            break
-        fi
-        log_error "IP inválida"
-    done
-    
-    while true; do
-        read -rp "Máscara de red (ej: 24): " netmask >&2
-        if [[ "$netmask" =~ ^[0-9]+$ ]] && [ "$netmask" -ge 1 ] && [ "$netmask" -le 32 ]; then
-            break
-        fi
-        log_error "Máscara inválida"
-    done
+    if ! validate_ip_cidr "$ip_cidr"; then
+        log_error "IP/CIDR invalida"
+        return 1
+    fi
     
     while true; do
         read -rp "DNS primario: " dns >&2
         if validate_ip "$dns"; then
             break
         fi
-        log_error "DNS inválida"
+        log_error "DNS invalida"
     done
     
-    configure_static_ip "$interface" "$ip" "$netmask" "$dns"
+    configure_static_ip "$interface" "$ip_cidr" "$dns"
 }
 
 #==============================================================================
-# INSTALACIÓN Y CONFIGURACIÓN DE BIND9
+# INSTALACION Y CONFIGURACION DE BIND9
 #==============================================================================
 
 check_bind_installed() {
@@ -299,7 +391,7 @@ check_bind_running() {
 
 install_bind() {
     if check_bind_installed; then
-        log_info "BIND9 ya está instalado"
+        log_info "BIND9 ya esta instalado"
         return 0
     fi
     
@@ -318,7 +410,7 @@ fix_selinux_permissions() {
     log_info "Configurando permisos SELinux..."
     
     if ! check_dependency restorecon; then
-        log_error "restorecon no está disponible"
+        log_error "restorecon no esta disponible"
         return 1
     fi
     
@@ -339,12 +431,12 @@ configure_firewall() {
     local interface="$1"
     
     if ! check_dependency firewall-cmd; then
-        log_info "firewalld no está disponible"
+        log_info "firewalld no esta disponible"
         return 0
     fi
     
     if ! systemctl is-active --quiet firewalld; then
-        log_info "firewalld no está activo"
+        log_info "firewalld no esta activo"
         return 0
     fi
     
@@ -422,7 +514,7 @@ EOFCONFIG
     chown root:named /etc/named/zones.conf
     chmod 640 /etc/named/zones.conf
     
-    log_success "Archivo named.conf configurado"
+    log_success "Archivo named.conf configurado con IP: $listen_ip"
 }
 
 start_bind_service() {
@@ -443,7 +535,7 @@ start_bind_service() {
 }
 
 #==============================================================================
-# GESTIÓN DE ZONAS DNS
+# GESTION DE ZONAS DNS
 #==============================================================================
 
 get_zone_file_path() {
@@ -467,12 +559,12 @@ create_zone() {
     serial=$(date +%Y%m%d%H)
     
     if ! validate_domain "$domain"; then
-        log_error "Dominio inválido: $domain"
+        log_error "Dominio invalido: $domain"
         return 1
     fi
     
     if ! validate_ip "$ip"; then
-        log_error "IP inválida: $ip"
+        log_error "IP invalida: $ip"
         return 1
     fi
     
@@ -519,7 +611,7 @@ EOF
     fi
     
     if ! named-checkconf; then
-        log_error "Error en la configuración de BIND"
+        log_error "Error en la configuracion de BIND"
         rm -f "$zone_file"
         sed -i "/zone \"${domain}\"/,/^$/d" /etc/named/zones.conf
         return 1
@@ -557,7 +649,7 @@ delete_zone() {
     local domain="$1"
     
     if ! validate_domain "$domain"; then
-        log_error "Dominio inválido: $domain"
+        log_error "Dominio invalido: $domain"
         return 1
     fi
     
@@ -588,12 +680,12 @@ add_record() {
     local value="$4"
     
     if ! validate_domain "$domain"; then
-        log_error "Dominio inválido: $domain"
+        log_error "Dominio invalido: $domain"
         return 1
     fi
     
     if ! validate_hostname "$hostname"; then
-        log_error "Hostname inválido: $hostname"
+        log_error "Hostname invalido: $hostname"
         return 1
     fi
     
@@ -608,14 +700,14 @@ add_record() {
     case "$type" in
         A)
             if ! validate_ip "$value"; then
-                log_error "IP inválida: $value"
+                log_error "IP invalida: $value"
                 return 1
             fi
             echo "${hostname}      IN      A       ${value}" >> "$zone_file"
             ;;
         CNAME)
             if ! validate_domain "$value" && ! validate_hostname "$value"; then
-                log_error "Valor CNAME inválido: $value"
+                log_error "Valor CNAME invalido: $value"
                 return 1
             fi
             echo "${hostname}      IN      CNAME   ${value}." >> "$zone_file"
@@ -655,7 +747,7 @@ show_zone() {
     local domain="$1"
     
     if ! validate_domain "$domain"; then
-        log_error "Dominio inválido: $domain"
+        log_error "Dominio invalido: $domain"
         return 1
     fi
     
@@ -672,13 +764,13 @@ show_zone() {
 }
 
 #==============================================================================
-# GESTIÓN DE LOGS
+# GESTION DE LOGS
 #==============================================================================
 
 show_logs() {
     local lines="${1:-50}"
     
-    log_info "Mostrando últimas $lines líneas de logs del servicio named:"
+    log_info "Mostrando ultimas $lines lineas de logs del servicio named:"
     journalctl -u named.service -n "$lines" --no-pager
 }
 
@@ -693,21 +785,21 @@ show_logs_errors() {
 }
 
 #==============================================================================
-# VALIDACIÓN Y PRUEBAS
+# VALIDACION Y PRUEBAS
 #==============================================================================
 
 test_resolution() {
     local domain="$1"
     
     if ! validate_domain "$domain"; then
-        log_error "Dominio inválido: $domain"
+        log_error "Dominio invalido: $domain"
         return 1
     fi
     
-    log_info "Probando resolución de $domain..."
+    log_info "Probando resolucion de $domain..."
     
     if ! check_dependency dig; then
-        log_error "dig no está disponible"
+        log_error "dig no esta disponible"
         return 1
     fi
     
@@ -715,7 +807,7 @@ test_resolution() {
     result=$(dig @127.0.0.1 "$domain" +short)
     
     if [[ -n "$result" ]]; then
-        log_success "Resolución exitosa: $domain -> $result"
+        log_success "Resolucion exitosa: $domain -> $result"
         return 0
     else
         log_error "No se pudo resolver $domain"
@@ -727,17 +819,17 @@ test_www_resolution() {
     local domain="$1"
     
     if ! validate_domain "$domain"; then
-        log_error "Dominio inválido: $domain"
+        log_error "Dominio invalido: $domain"
         return 1
     fi
     
-    log_info "Probando resolución de www.$domain..."
+    log_info "Probando resolucion de www.$domain..."
     
     local result
     result=$(dig @127.0.0.1 "www.$domain" +short)
     
     if [[ -n "$result" ]]; then
-        log_success "Resolución exitosa: www.$domain -> $result"
+        log_success "Resolucion exitosa: www.$domain -> $result"
         return 0
     else
         log_error "No se pudo resolver www.$domain"
@@ -746,30 +838,30 @@ test_www_resolution() {
 }
 
 validate_bind_config() {
-    log_info "Validando configuración de BIND..."
+    log_info "Validando configuracion de BIND..."
     
     if named-checkconf; then
-        log_success "Configuración válida"
+        log_success "Configuracion valida"
         return 0
     else
-        log_error "Configuración inválida"
+        log_error "Configuracion invalida"
         return 1
     fi
 }
 
 check_bind_status() {
     if check_bind_running; then
-        log_success "BIND9 está en ejecución"
+        log_success "BIND9 esta en ejecucion"
         systemctl status "$SYSTEMD_SERVICE" --no-pager
         return 0
     else
-        log_error "BIND9 no está en ejecución"
+        log_error "BIND9 no esta en ejecucion"
         return 1
     fi
 }
 
 #==============================================================================
-# FUNCIÓN DE AYUDA
+# FUNCION DE AYUDA
 #==============================================================================
 
 show_help() {
@@ -778,59 +870,42 @@ DNS Server Manager v${SCRIPT_VERSION} - Fedora Server 43
 
 USO: $0 [COMANDO] [OPCIONES]
 
-  install --interface IFACE [--ip IP] -> Instala y configura BIND9
-      --interface: Interfaz de red a utilizar (requerido)
-      --ip: IP del servidor DNS (opcional, pregunta si usar IP actual)
+INSTALACION:
+  install --interface IFACE [--ip IP[/CIDR]]    Instala y configura BIND9
 
-  list-interfaces -> Lista todas las interfaces de red disponibles
-  
-  check-static-ip --interface IFACE -> Verifica si la interfaz tiene IP estática
-      --interface: Interfaz a verificar (requerido)
-  
-  set-static-ip --interface IFACE --ip IP --netmask MASK --dns DNS -> Configura IP estática en la interfaz
-      --interface: Interfaz de red (requerido)
-      --ip: Dirección IP (requerido)
-      --netmask: Máscara en formato CIDR (requerido)
-      --dns: Servidor DNS primario (requerido)
+IP ESTaTICA:
+  list-interfaces                               Lista interfaces de red
+  check-static-ip --interface IFACE             Verifica IP estatica
+  set-static-ip --interface IFACE --ip IP/CIDR --dns DNS
+                                                Configura IP estatica
 
-  create-zone --domain DOMINIO --ip IP -> Crea una nueva zona DNS
-      --domain: Nombre del dominio (requerido)
-      --ip: Dirección IP para el dominio (requerido)
-  
-  list-zones -> Lista todas las zonas DNS configuradas
-  
-  show-zone --domain DOMINIO -> Muestra el contenido de una zona específica
-      --domain: Nombre del dominio (requerido)
-  
-  delete-zone --domain DOMINIO -> Elimina una zona DNS
-      --domain: Nombre del dominio (requerido)
+ZONAS:
+  create-zone --domain DOMINIO --ip IP          Crea zona DNS
+  list-zones                                    Lista zonas
+  show-zone --domain DOMINIO                    Muestra contenido de zona
+  delete-zone --domain DOMINIO                  Elimina zona
 
-  add-record --domain DOMINIO --hostname HOST --type TIPO --value VALOR -> Añade un nuevo registro a una zona existente
-      --domain: Dominio de la zona (requerido)
-      --hostname: Nombre del host (requerido)
-      --type: Tipo de registro (A o CNAME) (requerido)
-      --value: Valor del registro (requerido)
+REGISTROS:
+  add-record --domain DOMINIO --hostname HOST --type A|CNAME --value VALOR
+                                                Añade registro a zona
 
-  logs [--lines N] -> Muestra los logs del servicio BIND9
-      --lines: Número de líneas a mostrar (default: 50)
-  
-  logs-follow -> Muestra logs en tiempo real
-  
-  logs-errors -> Muestra solo mensajes de error
+LOGS:
+  logs [--lines N]                              Muestra logs (default: 50)
+  logs-follow                                   Logs en tiempo real
+  logs-errors                                   Solo errores
 
-  validate    -> Valida la configuración de BIND9
-  
-  test --domain DOMINIO -> Prueba la resolución de un dominio y su subdominio www
-      --domain: Dominio a probar (requerido)
-  
-  status -> Muestra el estado del servicio BIND9
+VALIDACION:
+  validate                                      Valida configuracion BIND
+  test --domain DOMINIO                         Prueba resolucion DNS
+  status                                        Estado del servicio
 
-  -h, --help -> Muestra esta ayuda
+  -h, --help                                    Muestra esta ayuda
+
 EOF
 }
 
 #==============================================================================
-# FUNCIÓN PRINCIPAL
+# FUNCION PRINCIPAL
 #==============================================================================
 
 main() {
@@ -862,7 +937,7 @@ main() {
                         shift 2
                         ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
@@ -878,21 +953,26 @@ main() {
             fi
             
             if [[ -z "$ip" ]]; then
-                if ! ip=$(prompt_use_current_ip "$interface"); then
-                    while true; do
-                        read -rp "Ingrese la IP para el servidor DNS: " ip >&2
-                        if validate_ip "$ip"; then
-                            break
-                        fi
-                        log_error "IP inválida"
-                    done
-                fi
+                ip=$(prompt_dns_ip_selection "$interface")
             fi
             
-            prompt_static_ip_config "$interface"
+            if ! validate_ip_or_cidr "$ip"; then
+                log_error "IP invalida: $ip"
+                exit 1
+            fi
+            
+            # Extraer solo la IP para BIND (sin CIDR)
+            local bind_ip
+            if [[ "$ip" =~ / ]]; then
+                bind_ip=$(extract_ip_from_cidr "$ip")
+            else
+                bind_ip="$ip"
+            fi
+            
+            ensure_static_ip "$interface" "$ip"
             
             install_bind || exit 1
-            configure_named_conf "$ip" || exit 1
+            configure_named_conf "$bind_ip" || exit 1
             start_bind_service "$interface" || exit 1
             ;;
             
@@ -906,7 +986,7 @@ main() {
                 case "$1" in
                     --interface) interface="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
@@ -918,35 +998,39 @@ main() {
             fi
             
             if check_static_ip "$interface"; then
-                log_success "IP estática configurada en $interface"
+                log_success "IP estatica configurada en $interface"
                 exit 0
             else
-                log_info "No hay IP estática configurada en $interface"
+                log_info "No hay IP estatica configurada en $interface"
                 exit 1
             fi
             ;;
             
         set-static-ip)
-            local interface="" ip="" netmask="" dns=""
+            local interface="" ip="" dns=""
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --interface) interface="$2"; shift 2 ;;
                     --ip) ip="$2"; shift 2 ;;
-                    --netmask) netmask="$2"; shift 2 ;;
                     --dns) dns="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
             done
             
-            if [[ -z "$interface" ]] || [[ -z "$ip" ]] || [[ -z "$netmask" ]] || [[ -z "$dns" ]]; then
-                log_error "Se requieren --interface, --ip, --netmask y --dns"
+            if [[ -z "$interface" ]] || [[ -z "$ip" ]] || [[ -z "$dns" ]]; then
+                log_error "Se requieren --interface, --ip y --dns"
                 exit 1
             fi
             
-            configure_static_ip "$interface" "$ip" "$netmask" "$dns" || exit 1
+            if ! validate_ip_cidr "$ip"; then
+                log_error "IP debe incluir CIDR (ej: 192.168.1.10/24)"
+                exit 1
+            fi
+            
+            configure_static_ip "$interface" "$ip" "$dns" || exit 1
             ;;
             
         create-zone)
@@ -956,7 +1040,7 @@ main() {
                     --domain) domain="$2"; shift 2 ;;
                     --ip) ip="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
@@ -980,7 +1064,7 @@ main() {
                 case "$1" in
                     --domain) domain="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
@@ -1000,7 +1084,7 @@ main() {
                 case "$1" in
                     --domain) domain="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
@@ -1023,7 +1107,7 @@ main() {
                     --type) type="$2"; shift 2 ;;
                     --value) value="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
@@ -1043,7 +1127,7 @@ main() {
                 case "$1" in
                     --lines) lines="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
@@ -1069,7 +1153,7 @@ main() {
                 case "$1" in
                     --domain) domain="$2"; shift 2 ;;
                     *)
-                        log_error "Opción desconocida: $1"
+                        log_error "Opcion desconocida: $1"
                         exit 1
                         ;;
                 esac
