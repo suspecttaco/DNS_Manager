@@ -3,7 +3,7 @@
 #==============================================================================
 # Script: DNS Server Manager - Fedora Server 43
 # Descripcion: Instalacion, configuracion y administracion de BIND9
-# Autor: Automatizacion DNS
+# Autor: Gomez Garcia Adiel
 # Sistema: Fedora Server 43
 #==============================================================================
 
@@ -13,11 +13,40 @@ set -euo pipefail
 # CONSTANTES Y VARIABLES GLOBALES
 #==============================================================================
 
-readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_VERSION="2.1.0"
 readonly BIND_CONFIG="/etc/named.conf"
 readonly BIND_ZONES_DIR="/var/named"
 readonly BIND_DATA_DIR="/var/named/data"
 readonly SYSTEMD_SERVICE="named"
+
+# Variable global para override
+OVERRIDE_MODE=false
+
+# Blacklists
+readonly BLACKLIST_DOMAINS=(
+    "localhost"
+    "local"
+    "invalid"
+    "test"
+    "example.com"
+    "example.net"
+    "example.org"
+    "example.edu"
+)
+
+readonly BLACKLIST_IPS=(
+    "0.0.0.0"
+    "255.255.255.255"
+    "127.0.0.1"
+    "127.0.0.53"
+)
+
+# Valores por defecto configurables
+readonly DEFAULT_TTL=604800
+readonly DEFAULT_REFRESH=604800
+readonly DEFAULT_RETRY=86400
+readonly DEFAULT_EXPIRE=2419200
+readonly DEFAULT_NEGATIVE_CACHE=604800
 
 # Colores para output
 readonly RED='\033[0;31m'
@@ -66,32 +95,103 @@ install_ipcalc() {
     fi
 }
 
-validate_ip() {
-    local ip="$1"
-    install_ipcalc
+is_blacklisted_domain() {
+    local domain="$1"
     
-    if ipcalc -c "$ip" &>/dev/null; then
+    if [[ "$OVERRIDE_MODE" == true ]]; then
+        return 1
+    fi
+    
+    for blacklisted in "${BLACKLIST_DOMAINS[@]}"; do
+        if [[ "$domain" == "$blacklisted" ]] || [[ "$domain" == *."$blacklisted" ]]; then
+            return 0
+        fi
+    done
+    
+    return 1
+}
+
+is_blacklisted_ip() {
+    local ip="$1"
+    
+    if [[ "$OVERRIDE_MODE" == true ]]; then
+        return 1
+    fi
+    
+    for blacklisted in "${BLACKLIST_IPS[@]}"; do
+        if [[ "$ip" == "$blacklisted" ]]; then
+            return 0
+        fi
+    done
+    
+    # Verificar rangos multicast (224.0.0.0/4)
+    local first_octet
+    first_octet=$(echo "$ip" | cut -d'.' -f1)
+    if [[ "$first_octet" -ge 224 ]] && [[ "$first_octet" -le 239 ]]; then
         return 0
     fi
+    
+    # Verificar rango loopback (127.0.0.0/8)
+    if [[ "$first_octet" == 127 ]]; then
+        return 0
+    fi
+    
     return 1
+}
+
+validate_ip() {
+    local ip="$1"
+    
+    if [[ "$OVERRIDE_MODE" == true ]]; then
+        return 0
+    fi
+    
+    install_ipcalc
+    
+    if ! ipcalc -c "$ip" &>/dev/null; then
+        return 1
+    fi
+    
+    if is_blacklisted_ip "$ip"; then
+        return 1
+    fi
+    
+    return 0
 }
 
 validate_ip_cidr() {
     local ip_cidr="$1"
+    
+    if [[ "$OVERRIDE_MODE" == true ]]; then
+        return 0
+    fi
+    
     install_ipcalc
     
     if [[ ! "$ip_cidr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
         return 1
     fi
     
-    if ipcalc -c "$ip_cidr" &>/dev/null; then
-        return 0
+    if ! ipcalc -c "$ip_cidr" &>/dev/null; then
+        return 1
     fi
-    return 1
+    
+    local ip
+    ip=$(extract_ip_from_cidr "$ip_cidr")
+    
+    if is_blacklisted_ip "$ip"; then
+        return 1
+    fi
+    
+    return 0
 }
 
 validate_ip_or_cidr() {
     local input="$1"
+    
+    if [[ "$OVERRIDE_MODE" == true ]]; then
+        return 0
+    fi
     
     if [[ "$input" =~ / ]]; then
         validate_ip_cidr "$input"
@@ -112,16 +212,31 @@ extract_netmask_from_cidr() {
 
 validate_domain() {
     local domain="$1"
-    local regex='^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$'
     
-    if [[ $domain =~ $regex ]]; then
+    if [[ "$OVERRIDE_MODE" == true ]]; then
         return 0
     fi
-    return 1
+    
+    local regex='^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$'
+    
+    if [[ ! $domain =~ $regex ]]; then
+        return 1
+    fi
+    
+    if is_blacklisted_domain "$domain"; then
+        return 1
+    fi
+    
+    return 0
 }
 
 validate_hostname() {
     local hostname="$1"
+    
+    if [[ "$OVERRIDE_MODE" == true ]]; then
+        return 0
+    fi
+    
     local regex='^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?$'
     
     if [[ $hostname =~ $regex ]]; then
@@ -130,8 +245,26 @@ validate_hostname() {
     return 1
 }
 
+get_reverse_zone_from_ip() {
+    local ip="$1"
+    local octets
+    IFS='.' read -ra octets <<< "$ip"
+    
+    # Para clase C (mas comun)
+    echo "${octets[2]}.${octets[1]}.${octets[0]}.in-addr.arpa"
+}
+
+get_reverse_ptr_name() {
+    local ip="$1"
+    local octets
+    IFS='.' read -ra octets <<< "$ip"
+    
+    # Ultimo octeto para PTR
+    echo "${octets[3]}"
+}
+
 #==============================================================================
-# GESTION DE INTERFACES Y IP ESTaTICA
+# GESTION DE INTERFACES Y IP ESTATICA
 #==============================================================================
 
 list_network_interfaces() {
@@ -177,6 +310,11 @@ get_interface_firewall_zone() {
 
 check_interface_exists() {
     local interface="$1"
+    
+    if [[ "$OVERRIDE_MODE" == true ]]; then
+        return 0
+    fi
+    
     if ip link show "$interface" &>/dev/null; then
         return 0
     fi
@@ -289,13 +427,10 @@ ensure_static_ip() {
     local dns_ip
     local dns_ip_cidr
     
-    # Determinar si viene con CIDR o sin CIDR
     if [[ "$dns_ip_input" =~ / ]]; then
-        # Viene con CIDR
         dns_ip=$(extract_ip_from_cidr "$dns_ip_input")
         dns_ip_cidr="$dns_ip_input"
     else
-        # Solo IP
         dns_ip="$dns_ip_input"
         dns_ip_cidr=""
     fi
@@ -305,11 +440,9 @@ ensure_static_ip() {
     local current_ip_cidr
     current_ip_cidr=$(get_interface_ip_cidr "$interface")
     
-    # Si la IP del DNS es diferente a la actual, necesitamos cambiarla
     if [[ "$dns_ip" != "$current_ip" ]]; then
         log_info "La IP del DNS ($dns_ip) es diferente a la IP actual ($current_ip)"
         
-        # Si no vino con CIDR, pedirla
         if [[ -z "$dns_ip_cidr" ]]; then
             while true; do
                 read -rp "Ingrese CIDR para $dns_ip (ej: 24 para /24): " cidr >&2
@@ -317,7 +450,7 @@ ensure_static_ip() {
                     dns_ip_cidr="$dns_ip/$cidr"
                     break
                 fi
-                log_error "CIDR inválido"
+                log_error "CIDR invalido"
             done
         fi
         
@@ -327,18 +460,16 @@ ensure_static_ip() {
             if validate_ip "$dns"; then
                 break
             fi
-            log_error "DNS inválida"
+            log_error "DNS invalida"
         done
         
         configure_static_ip "$interface" "$dns_ip_cidr" "$dns" || return 1
         return 0
     fi
     
-    # Si la IP es la misma, verificar si ya tiene IP estática
     if check_static_ip "$interface"; then
-        log_success "La interfaz $interface ya tiene IP estática configurada"
+        log_success "La interfaz $interface ya tiene IP estatica configurada"
         
-        # Preguntar si quiere cambiar DNS
         read -rp "¿Desea configurar/cambiar el DNS? (s/n): " response >&2
         
         if [[ "$response" =~ ^[sS]$ ]]; then
@@ -348,10 +479,9 @@ ensure_static_ip() {
                 if validate_ip "$dns"; then
                     break
                 fi
-                log_error "DNS inválida"
+                log_error "DNS invalida"
             done
             
-            # Si no tenemos el CIDR, usar el actual
             if [[ -z "$dns_ip_cidr" ]]; then
                 dns_ip_cidr="$current_ip_cidr"
             fi
@@ -362,12 +492,11 @@ ensure_static_ip() {
         return 0
     fi
     
-    # Si no tiene IP estática, preguntar si quiere configurarla
-    log_info "La interfaz $interface no tiene IP estática configurada"
-    read -rp "¿Desea configurar IP estática? (s/n): " response >&2
+    log_info "La interfaz $interface no tiene IP estatica configurada"
+    read -rp "¿Desea configurar IP estatica? (s/n): " response >&2
     
     if [[ ! "$response" =~ ^[sS]$ ]]; then
-        log_info "Continuando sin configurar IP estática"
+        log_info "Continuando sin configurar IP estatica"
         return 0
     fi
     
@@ -378,7 +507,7 @@ ensure_static_ip() {
     fi
     
     if ! validate_ip_cidr "$ip_cidr"; then
-        log_error "IP/CIDR inválida"
+        log_error "IP/CIDR invalida"
         return 1
     fi
     
@@ -387,7 +516,7 @@ ensure_static_ip() {
         if validate_ip "$dns"; then
             break
         fi
-        log_error "DNS inválida"
+        log_error "DNS invalida"
     done
     
     configure_static_ip "$interface" "$ip_cidr" "$dns"
@@ -565,6 +694,11 @@ get_zone_file_path() {
     echo "${BIND_ZONES_DIR}/db.${domain}"
 }
 
+get_reverse_zone_file_path() {
+    local reverse_zone="$1"
+    echo "${BIND_ZONES_DIR}/db.${reverse_zone}"
+}
+
 zone_exists() {
     local domain="$1"
     
@@ -577,16 +711,21 @@ zone_exists() {
 create_zone() {
     local domain="$1"
     local ip="$2"
+    local ttl="${3:-$DEFAULT_TTL}"
+    local refresh="${4:-$DEFAULT_REFRESH}"
+    local retry="${5:-$DEFAULT_RETRY}"
+    local expire="${6:-$DEFAULT_EXPIRE}"
+    local negative="${7:-$DEFAULT_NEGATIVE_CACHE}"
     local serial
     serial=$(date +%Y%m%d%H)
     
     if ! validate_domain "$domain"; then
-        log_error "Dominio invalido: $domain"
+        log_error "Dominio invalido o en blacklist: $domain"
         return 1
     fi
     
     if ! validate_ip "$ip"; then
-        log_error "IP invalida: $ip"
+        log_error "IP invalida o en blacklist: $ip"
         return 1
     fi
     
@@ -608,13 +747,13 @@ zone "${domain}" {
 EOF
     
     cat > "$zone_file" <<EOF
-\$TTL    604800
+\$TTL    ${ttl}
 @       IN      SOA     ns.${domain}. admin.${domain}. (
                         ${serial}       ; Serial
-                        604800          ; Refresh
-                        86400           ; Retry
-                        2419200         ; Expire
-                        604800 )        ; Negative Cache TTL
+                        ${refresh}      ; Refresh
+                        ${retry}        ; Retry
+                        ${expire}       ; Expire
+                        ${negative} )   ; Negative Cache TTL
 ;
 @       IN      NS      ns.${domain}.
 @       IN      A       ${ip}
@@ -632,18 +771,20 @@ EOF
         restorecon -v /etc/named/zones.conf &>/dev/null || true
     fi
     
-    if ! named-checkconf; then
-        log_error "Error en la configuracion de BIND"
-        rm -f "$zone_file"
-        sed -i "/zone \"${domain}\"/,/^$/d" /etc/named/zones.conf
-        return 1
-    fi
-    
-    if ! named-checkzone "$domain" "$zone_file" &>/dev/null; then
-        log_error "Error en el archivo de zona"
-        rm -f "$zone_file"
-        sed -i "/zone \"${domain}\"/,/^$/d" /etc/named/zones.conf
-        return 1
+    if [[ "$OVERRIDE_MODE" != true ]]; then
+        if ! named-checkconf; then
+            log_error "Error en la configuracion de BIND"
+            rm -f "$zone_file"
+            sed -i "/zone \"${domain}\"/,/^$/d" /etc/named/zones.conf
+            return 1
+        fi
+        
+        if ! named-checkzone "$domain" "$zone_file" &>/dev/null; then
+            log_error "Error en el archivo de zona"
+            rm -f "$zone_file"
+            sed -i "/zone \"${domain}\"/,/^$/d" /etc/named/zones.conf
+            return 1
+        fi
     fi
     
     systemctl reload "$SYSTEMD_SERVICE" || {
@@ -652,6 +793,128 @@ EOF
     }
     
     log_success "Zona $domain creada correctamente"
+    return 0
+}
+
+create_reverse_zone() {
+    local ip="$1"
+    local domain="$2"
+    local ttl="${3:-$DEFAULT_TTL}"
+    local refresh="${4:-$DEFAULT_REFRESH}"
+    local retry="${5:-$DEFAULT_RETRY}"
+    local expire="${6:-$DEFAULT_EXPIRE}"
+    local negative="${7:-$DEFAULT_NEGATIVE_CACHE}"
+    local serial
+    serial=$(date +%Y%m%d%H)
+    
+    if ! validate_ip "$ip"; then
+        log_error "IP invalida o en blacklist: $ip"
+        return 1
+    fi
+    
+    local reverse_zone
+    reverse_zone=$(get_reverse_zone_from_ip "$ip")
+    
+    local ptr_name
+    ptr_name=$(get_reverse_ptr_name "$ip")
+    
+    if zone_exists "$reverse_zone"; then
+        log_info "La zona inversa $reverse_zone ya existe, añadiendo registro PTR"
+        
+        local zone_file
+        zone_file=$(get_reverse_zone_file_path "$reverse_zone")
+        
+        # Verificar si el PTR ya existe
+        if grep -q "^${ptr_name}[[:space:]]" "$zone_file"; then
+            log_error "El registro PTR para $ip ya existe"
+            return 1
+        fi
+        
+        echo "${ptr_name}    IN      PTR     ${domain}." >> "$zone_file"
+        
+        # Actualizar serial
+        sed -i "s/[0-9]\{10\}.*; Serial/${serial}       ; Serial/" "$zone_file"
+        
+        chown root:named "$zone_file"
+        chmod 640 "$zone_file"
+        
+        if check_dependency restorecon; then
+            restorecon -v "$zone_file" &>/dev/null || true
+        fi
+        
+        if [[ "$OVERRIDE_MODE" != true ]]; then
+            if ! named-checkzone "$reverse_zone" "$zone_file" &>/dev/null; then
+                log_error "Error en el archivo de zona inversa"
+                return 1
+            fi
+        fi
+        
+        systemctl reload "$SYSTEMD_SERVICE" || {
+            log_error "Error al recargar BIND"
+            return 1
+        }
+        
+        log_success "Registro PTR añadido a zona inversa existente"
+        return 0
+    fi
+    
+    local zone_file
+    zone_file=$(get_reverse_zone_file_path "$reverse_zone")
+    
+    cat >> /etc/named/zones.conf <<EOF
+zone "${reverse_zone}" {
+    type master;
+    file "${zone_file}";
+    allow-update { none; };
+};
+
+EOF
+    
+    cat > "$zone_file" <<EOF
+\$TTL    ${ttl}
+@       IN      SOA     ns.${domain}. admin.${domain}. (
+                        ${serial}       ; Serial
+                        ${refresh}      ; Refresh
+                        ${retry}        ; Retry
+                        ${expire}       ; Expire
+                        ${negative} )   ; Negative Cache TTL
+;
+@       IN      NS      ns.${domain}.
+${ptr_name}    IN      PTR     ${domain}.
+EOF
+    
+    chown root:named "$zone_file"
+    chmod 640 "$zone_file"
+    chown root:named /etc/named/zones.conf
+    chmod 640 /etc/named/zones.conf
+    
+    if check_dependency restorecon; then
+        restorecon -v "$zone_file" &>/dev/null || true
+        restorecon -v /etc/named/zones.conf &>/dev/null || true
+    fi
+    
+    if [[ "$OVERRIDE_MODE" != true ]]; then
+        if ! named-checkconf; then
+            log_error "Error en la configuracion de BIND"
+            rm -f "$zone_file"
+            sed -i "/zone \"${reverse_zone}\"/,/^$/d" /etc/named/zones.conf
+            return 1
+        fi
+        
+        if ! named-checkzone "$reverse_zone" "$zone_file" &>/dev/null; then
+            log_error "Error en el archivo de zona inversa"
+            rm -f "$zone_file"
+            sed -i "/zone \"${reverse_zone}\"/,/^$/d" /etc/named/zones.conf
+            return 1
+        fi
+    fi
+    
+    systemctl reload "$SYSTEMD_SERVICE" || {
+        log_error "Error al recargar BIND"
+        return 1
+    }
+    
+    log_success "Zona inversa $reverse_zone creada correctamente"
     return 0
 }
 
@@ -728,9 +991,11 @@ add_record() {
             echo "${hostname}      IN      A       ${value}" >> "$zone_file"
             ;;
         CNAME)
-            if ! validate_domain "$value" && ! validate_hostname "$value"; then
-                log_error "Valor CNAME invalido: $value"
-                return 1
+            if [[ "$OVERRIDE_MODE" != true ]]; then
+                if ! validate_domain "$value" && ! validate_hostname "$value"; then
+                    log_error "Valor CNAME invalido: $value"
+                    return 1
+                fi
             fi
             echo "${hostname}      IN      CNAME   ${value}." >> "$zone_file"
             ;;
@@ -751,9 +1016,11 @@ add_record() {
         restorecon -v "$zone_file" &>/dev/null || true
     fi
     
-    if ! named-checkzone "$domain" "$zone_file" &>/dev/null; then
-        log_error "Error en el archivo de zona"
-        return 1
+    if [[ "$OVERRIDE_MODE" != true ]]; then
+        if ! named-checkzone "$domain" "$zone_file" &>/dev/null; then
+            log_error "Error en el archivo de zona"
+            return 1
+        fi
     fi
     
     systemctl reload "$SYSTEMD_SERVICE" || {
@@ -859,6 +1126,33 @@ test_www_resolution() {
     fi
 }
 
+test_reverse_resolution() {
+    local ip="$1"
+    
+    if ! validate_ip "$ip"; then
+        log_error "IP invalida: $ip"
+        return 1
+    fi
+    
+    log_info "Probando resolucion inversa de $ip..."
+    
+    if ! check_dependency dig; then
+        log_error "dig no esta disponible"
+        return 1
+    fi
+    
+    local result
+    result=$(dig @127.0.0.1 -x "$ip" +short)
+    
+    if [[ -n "$result" ]]; then
+        log_success "Resolucion inversa exitosa: $ip -> $result"
+        return 0
+    else
+        log_error "No se pudo resolver inversamente $ip"
+        return 1
+    fi
+}
+
 validate_bind_config() {
     log_info "Validando configuracion de BIND..."
     
@@ -890,19 +1184,22 @@ show_help() {
     cat <<EOF
 DNS Server Manager v${SCRIPT_VERSION} - Fedora Server 43
 
-USO: $0 [COMANDO] [OPCIONES]
+USO: $0 [COMANDO] [-o|--override] [OPCIONES]
 
 INSTALACION:
   install --interface IFACE [--ip IP[/CIDR]]    Instala y configura BIND9
 
-IP ESTaTICA:
+IP ESTATICA:
   list-interfaces                               Lista interfaces de red
   check-static-ip --interface IFACE             Verifica IP estatica
   set-static-ip --interface IFACE --ip IP/CIDR --dns DNS
                                                 Configura IP estatica
 
 ZONAS:
-  create-zone --domain DOMINIO --ip IP          Crea zona DNS
+  create-zone --domain DOMINIO --ip IP [--ttl TTL] [--refresh R] [--retry RT] [--expire E] [--negative N]
+                                                Crea zona DNS (con SOA personalizado)
+  create-reverse-zone --ip IP --domain DOMINIO [opciones SOA]
+                                                Crea zona inversa (PTR)
   list-zones                                    Lista zonas
   show-zone --domain DOMINIO                    Muestra contenido de zona
   delete-zone --domain DOMINIO                  Elimina zona
@@ -919,9 +1216,20 @@ LOGS:
 VALIDACION:
   validate                                      Valida configuracion BIND
   test --domain DOMINIO                         Prueba resolucion DNS
+  test-reverse --ip IP                          Prueba resolucion inversa
   status                                        Estado del servicio
 
   -h, --help                                    Muestra esta ayuda
+
+OVERRIDE:
+  -o, --override                                Omite validaciones y blacklist
+
+VALORES SOA POR DEFECTO:
+  TTL: ${DEFAULT_TTL}s (7 dias)
+  Refresh: ${DEFAULT_REFRESH}s (7 dias)
+  Retry: ${DEFAULT_RETRY}s (1 dia)
+  Expire: ${DEFAULT_EXPIRE}s (28 dias)
+  Negative: ${DEFAULT_NEGATIVE_CACHE}s (7 dias)
 
 EOF
 }
@@ -940,6 +1248,16 @@ main() {
     
     local command="$1"
     shift
+    
+    if [[ "$command" == "-o" ]] || [[ "$command" == "--override" ]]; then
+        OVERRIDE_MODE=true
+        if [[ $# -eq 0 ]]; then
+            show_help
+            exit 0
+        fi
+        command="$1"
+        shift
+    fi
     
     case "$command" in
         -h|--help)
@@ -983,7 +1301,6 @@ main() {
                 exit 1
             fi
             
-            # Extraer solo la IP para BIND (sin CIDR)
             local bind_ip
             if [[ "$ip" =~ / ]]; then
                 bind_ip=$(extract_ip_from_cidr "$ip")
@@ -1056,11 +1373,16 @@ main() {
             ;;
             
         create-zone)
-            local domain="" ip=""
+            local domain="" ip="" ttl="" refresh="" retry="" expire="" negative=""
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --domain) domain="$2"; shift 2 ;;
                     --ip) ip="$2"; shift 2 ;;
+                    --ttl) ttl="$2"; shift 2 ;;
+                    --refresh) refresh="$2"; shift 2 ;;
+                    --retry) retry="$2"; shift 2 ;;
+                    --expire) expire="$2"; shift 2 ;;
+                    --negative) negative="$2"; shift 2 ;;
                     *)
                         log_error "Opcion desconocida: $1"
                         exit 1
@@ -1073,7 +1395,33 @@ main() {
                 exit 1
             fi
             
-            create_zone "$domain" "$ip" || exit 1
+            create_zone "$domain" "$ip" "$ttl" "$refresh" "$retry" "$expire" "$negative" || exit 1
+            ;;
+            
+        create-reverse-zone)
+            local ip="" domain="" ttl="" refresh="" retry="" expire="" negative=""
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --ip) ip="$2"; shift 2 ;;
+                    --domain) domain="$2"; shift 2 ;;
+                    --ttl) ttl="$2"; shift 2 ;;
+                    --refresh) refresh="$2"; shift 2 ;;
+                    --retry) retry="$2"; shift 2 ;;
+                    --expire) expire="$2"; shift 2 ;;
+                    --negative) negative="$2"; shift 2 ;;
+                    *)
+                        log_error "Opcion desconocida: $1"
+                        exit 1
+                        ;;
+                esac
+            done
+            
+            if [[ -z "$ip" ]] || [[ -z "$domain" ]]; then
+                log_error "Se requieren --ip y --domain"
+                exit 1
+            fi
+            
+            create_reverse_zone "$ip" "$domain" "$ttl" "$refresh" "$retry" "$expire" "$negative" || exit 1
             ;;
             
         list-zones)
@@ -1188,6 +1536,26 @@ main() {
             
             test_resolution "$domain" || exit 1
             test_www_resolution "$domain" || exit 1
+            ;;
+            
+        test-reverse)
+            local ip=""
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --ip) ip="$2"; shift 2 ;;
+                    *)
+                        log_error "Opcion desconocida: $1"
+                        exit 1
+                        ;;
+                esac
+            done
+            
+            if [[ -z "$ip" ]]; then
+                log_error "Se requiere --ip"
+                exit 1
+            fi
+            
+            test_reverse_resolution "$ip" || exit 1
             ;;
             
         status)
